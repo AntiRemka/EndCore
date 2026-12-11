@@ -1,167 +1,266 @@
+cat > install-remnanode.sh <<'INSTALL_SCRIPT'
 #!/usr/bin/env bash
-# Remnawave Node + Caddy self-steal (VLESS + XHTTP + Reality)
-# Ubuntu/Debian, чистый VDS, запуск от root: bash install-node.sh
-# До запуска: A-запись домена уже указывает на этот сервер (без CDN-проксирования),
-# нода создана в панели и у вас есть SECRET_KEY.
-set -euo pipefail
-
-[[ $EUID -eq 0 ]] || { echo "Запустите от root"; exit 1; }
-
-read -rp  "Домен ноды (нейтральный): " DOMAIN
-read -rp  "IP панели Remnawave: " PANEL_IP
-read -rp  "NODE_PORT [2222]: " NODE_PORT; NODE_PORT=${NODE_PORT:-2222}
-read -rsp "SECRET_KEY из панели: " SECRET_KEY; echo
-SECRET_KEY=${SECRET_KEY#SECRET_KEY=}
-SECRET_KEY=${SECRET_KEY//\"/}
-[[ -n $DOMAIN && -n $PANEL_IP && -n $SECRET_KEY ]] || { echo "Пустое значение"; exit 1; }
-
-apt-get update -qq
-apt-get install -y -qq curl openssl ufw
-command -v docker >/dev/null || curl -fsSL https://get.docker.com | sh
-
-# BBR
-cat > /etc/sysctl.d/99-node.conf <<EOF
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
-EOF
-sysctl -p /etc/sysctl.d/99-node.conf >/dev/null || echo "Предупреждение: BBR не включился, продолжаю"
-
-mkdir -p /opt/remnanode /opt/selfsteal/html
-cd /opt/remnanode
-
+set -Eeuo pipefail
 umask 077
-cat > .env <<EOF
-NODE_PORT=${NODE_PORT}
-SECRET_KEY=${SECRET_KEY}
-EOF
-umask 022
 
-cat > docker-compose.yml <<'EOF'
+die() {
+  printf 'Ошибка: %s\n' "$*" >&2
+  exit 1
+}
+
+[[ $EUID -eq 0 ]] || die "Запусти скрипт через sudo bash."
+[[ -d /run/systemd/system && -r /etc/os-release ]] ||
+  die "Требуется Debian или Ubuntu с systemd."
+. /etc/os-release
+case "$ID" in
+  debian|ubuntu) ;;
+  *) die "Этот установщик рассчитан на Debian и Ubuntu." ;;
+esac
+
+if [[ ${SSH_CONNECTION:-} == *:* ]]; then
+  die "Текущая SSH-сессия использует IPv6. Переподключись по IPv4."
+fi
+
+node_dir=/opt/remnanode
+site_dir=/opt/remnawave-selfsteal
+rules=/etc/remnanode-firewall.nft
+unit=/etc/systemd/system/remnanode-firewall.service
+override=/etc/systemd/system/docker.service.d/remnanode-firewall.conf
+ipv6_conf=/etc/sysctl.d/99-remnanode-ipv6.conf
+
+for path in "$node_dir" "$site_dir" "$rules" "$unit" "$override" "$ipv6_conf"; do
+  [[ ! -e $path && ! -L $path ]] || die "Путь уже существует: $path"
+done
+
+read -rp 'Домен Selfsteal, например edge.example.com: ' domain
+domain=${domain,,}
+label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+[[ ${#domain} -le 253 && $domain =~ ^($label\.)+$label$ ]] ||
+  die "Введи доменное имя без https://, порта и пути."
+
+read -rp 'Исходящий IPv4 панели Remnawave: ' panel_ip
+[[ $panel_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "Некорректный IPv4."
+IFS=. read -ra octets <<< "$panel_ip"
+for octet in "${octets[@]}"; do
+  [[ $octet =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( 10#$octet <= 255 )) ||
+    die "Некорректный IPv4."
+done
+
+read -rsp 'SECRET_KEY ноды из панели Remnawave: ' secret
+printf '\n'
+[[ -n $secret && $secret != *"'"* && $secret != *\\* && $secret != *$'\r'* ]] ||
+  die "Требуется однострочный SECRET_KEY из панели."
+
+apt-get update
+apt-get install -y ca-certificates curl nftables iproute2 procps openssl
+
+for port in 80 443 2222 9443; do
+  [[ -z $(ss -H -ltn "sport = :$port") ]] ||
+    die "TCP-порт $port занят. Проверь: ss -ltnp 'sport = :$port'"
+done
+
+if nft list table inet remnanode_guard >/dev/null 2>&1; then
+  die "Таблица nftables remnanode_guard уже существует."
+fi
+
+if ! command -v docker >/dev/null; then
+  installer=$(mktemp)
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSL https://get.docker.com -o "$installer"
+  sh "$installer"
+fi
+docker compose version >/dev/null || die "Требуется Docker Compose v2."
+systemctl enable --now docker
+for name in remnanode caddy-remnawave; do
+  if docker container inspect "$name" >/dev/null 2>&1; then
+    die "Контейнер $name уже существует."
+  fi
+done
+
+# Фильтр применяется к хосту: оба контейнера используют network_mode: host.
+# Повторное применение атомарно обновляет только нашу таблицу.
+cat > "$rules" <<EOF
+add table inet remnanode_guard
+flush table inet remnanode_guard
+table inet remnanode_guard {
+  chain input {
+    type filter hook input priority -100; policy accept;
+    meta nfproto ipv6 counter drop
+    ip saddr != $panel_ip tcp dport 2222 counter drop
+  }
+}
+EOF
+nft -c -f "$rules"
+
+nft_bin=$(command -v nft)
+cat > "$unit" <<EOF
+[Unit]
+Description=Remnawave node firewall
+After=nftables.service ufw.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$nft_bin -f $rules
+ExecReload=$nft_bin -f $rules
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+install -d -m 755 "$(dirname "$override")"
+cat > "$override" <<'EOF'
+[Unit]
+Requires=remnanode-firewall.service
+After=remnanode-firewall.service
+EOF
+systemctl daemon-reload
+systemctl enable --now remnanode-firewall.service
+
+if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; then
+  ufw allow from "$panel_ip" to any port 2222 proto tcp
+  ufw allow 80/tcp
+  ufw allow 443/tcp
+fi
+
+cat > "$ipv6_conf" <<'EOF'
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.all.disable_ipv6 = 1
+EOF
+if [[ -d /proc/sys/net/ipv6/conf ]]; then
+  sysctl -p "$ipv6_conf"
+fi
+
+install -d -m 700 "$node_dir" "$site_dir"
+install -d -m 755 "$site_dir/html"
+
+printf "NODE_PORT=2222\nSECRET_KEY='%s'\n" "$secret" > "$node_dir/.env"
+unset secret
+cat > "$node_dir/compose.yaml" <<'EOF'
 services:
   remnanode:
+    image: remnawave/node:latest
     container_name: remnanode
     hostname: remnanode
-    image: remnawave/node:latest
+    restart: unless-stopped
     network_mode: host
-    restart: always
-    cap_add:
-      - NET_ADMIN
-    env_file: .env
-    ulimits:
-      nofile:
-        soft: 1048576
-        hard: 1048576
-    logging:
-      options: { max-size: "10m", max-file: "3" }
+    env_file:
+      - .env
+EOF
 
+printf 'SELF_STEAL_DOMAIN=%s\n' "$domain" > "$site_dir/.env"
+
+# Публичный TCP/443 занимает Xray. Caddy получает сертификат через HTTP-01.
+cat > "$site_dir/Caddyfile" <<'EOF'
+{
+    https_port 9443
+    auto_https disable_redirects
+}
+
+http://{$SELF_STEAL_DOMAIN} {
+    bind 0.0.0.0
+    redir https://{$SELF_STEAL_DOMAIN}{uri} permanent
+}
+
+https://{$SELF_STEAL_DOMAIN} {
+    bind 127.0.0.1
+    tls {
+        issuer acme {
+            disable_tlsalpn_challenge
+        }
+    }
+    root * /var/www/html
+    file_server
+}
+EOF
+
+cat > "$site_dir/html/index.html" <<EOF
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$domain</title>
+</head>
+<body>
+  <main><h1>$domain</h1><p>Сайт работает.</p></main>
+</body>
+</html>
+EOF
+chmod 644 "$site_dir/html/index.html"
+
+cat > "$site_dir/compose.yaml" <<'EOF'
+services:
   caddy:
-    container_name: caddy-selfsteal
     image: caddy:2
+    container_name: caddy-remnawave
+    restart: unless-stopped
     network_mode: host
-    restart: always
+    env_file:
+      - .env
     volumes:
-      - /opt/selfsteal/Caddyfile:/etc/caddy/Caddyfile:ro
-      - /opt/selfsteal/html:/srv:ro
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./html:/var/www/html:ro
       - caddy_data:/data
       - caddy_config:/config
-    logging:
-      options: { max-size: "10m", max-file: "3" }
 
 volumes:
   caddy_data:
   caddy_config:
 EOF
 
-cat > /opt/selfsteal/Caddyfile <<EOF
-{
-	https_port 9443
-	servers {
-		protocols h1 h2
-	}
-}
+short_id=$(openssl rand -hex 8)
+cat > "$node_dir/panel-settings.txt" <<EOF
+Нода в Remnawave
+  Адрес подключения панели: публичный IPv4 этого VPS
+  Порт API: 2222
+  Разрешённый исходящий IPv4 панели: $panel_ip
 
-http://${DOMAIN} {
-	redir https://${DOMAIN}{uri} permanent
-}
+Профиль Xray в Remnawave
+  protocol: vless
+  listen: 0.0.0.0
+  port: 443
+  settings.decryption: none
+  streamSettings.network: tcp
+  streamSettings.security: reality
+  realitySettings.target: 127.0.0.1:9443
+  realitySettings.xver: 0
+  realitySettings.serverNames: ["$domain"]
+  realitySettings.shortIds: ["$short_id"]
+  realitySettings.privateKey: приватный ключ пары REALITY из панели
 
-https://${DOMAIN} {
-	bind 127.0.0.1
-	root * /srv
-	encode gzip
-	file_server
-}
+Host и клиент
+  Адрес: $domain
+  Порт: 443
+  SNI: $domain
+  Fingerprint: chrome
+  Short ID: $short_id
+  Public key: публичный ключ той же пары REALITY
+  Flow: xtls-rprx-vision (согласовать в профиле и клиенте)
 EOF
 
-# Заглушка. ЗАМЕНИТЕ на свой уникальный сайт, разный на каждой ноде.
-[[ -f /opt/selfsteal/html/index.html ]] || cat > /opt/selfsteal/html/index.html <<EOF
-<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${DOMAIN}</title>
-<body style="font-family:system-ui;max-width:40rem;margin:4rem auto;padding:0 1rem">
-<h1>${DOMAIN}</h1><p>Internal file storage. Authorized users only.</p>
-</body></html>
-EOF
+node_compose=(docker compose --project-directory "$node_dir" -f "$node_dir/compose.yaml")
+site_compose=(docker compose --project-directory "$site_dir" -f "$site_dir/compose.yaml")
 
-# Firewall: сначала SSH, чтобы не потерять доступ
-SSH_PORT=$(sshd -T 2>/dev/null | awk '/^port /&&!p{print $2; p=1}' || true); SSH_PORT=${SSH_PORT:-22}
-ufw allow "${SSH_PORT}/tcp"
-ufw allow 80/tcp
-ufw allow 443/tcp
-ufw allow from "${PANEL_IP}" to any port "${NODE_PORT}" proto tcp
-ufw --force enable
+"${node_compose[@]}" pull
+"${site_compose[@]}" pull
+"${site_compose[@]}" run --rm --no-deps caddy \
+  caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+"${site_compose[@]}" up -d
+"${node_compose[@]}" up -d
 
-docker compose up -d
+printf '\nОжидаю HTTPS-сертификат для %s...\n' "$domain"
+if ! curl --silent --fail --noproxy '*' \
+    --retry 24 --retry-all-errors --retry-delay 5 --retry-max-time 125 \
+    --max-time 5 --resolve "$domain:9443:127.0.0.1" \
+    "https://$domain:9443/" -o /dev/null; then
+  die "Контейнеры запущены, но HTTPS ещё не подтверждён. Проверь DNS, доступность TCP/80 и docker logs caddy-remnawave. Параметры панели сохранены в $node_dir/panel-settings.txt."
+fi
 
-# Ключи Reality и готовый Config Profile
-KEYS=$(docker run --rm ghcr.io/xtls/xray-core x25519)
-PRIV=$(echo "$KEYS" | awk -F': *' '/Private/{print $2; exit}')
-[[ -n $PRIV ]] || { echo "Не удалось получить ключ:"; echo "$KEYS"; exit 1; }
-SID=$(openssl rand -hex 8)
-XPATH="/$(openssl rand -hex 6)"
-TAG="XHTTP_$(openssl rand -hex 3)"
+printf '\nЛокальный HTTPS проверен. Параметры сохранены в %s/panel-settings.txt\n\n' "$node_dir"
+cat "$node_dir/panel-settings.txt"
+INSTALL_SCRIPT
 
-cat > /opt/remnanode/config-profile.json <<EOF
-{
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "tag": "${TAG}",
-      "port": 443,
-      "listen": "0.0.0.0",
-      "protocol": "vless",
-      "settings": { "clients": [], "decryption": "none" },
-      "streamSettings": {
-        "network": "xhttp",
-        "security": "reality",
-        "xhttpSettings": { "path": "${XPATH}", "mode": "auto" },
-        "realitySettings": {
-          "target": "127.0.0.1:9443",
-          "xver": 0,
-          "serverNames": ["${DOMAIN}"],
-          "privateKey": "${PRIV}",
-          "shortIds": ["${SID}"]
-        }
-      },
-      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
-    }
-  ],
-  "outbounds": [
-    { "tag": "DIRECT", "protocol": "freedom" },
-    { "tag": "BLOCK", "protocol": "blackhole" }
-  ],
-  "routing": {
-    "rules": [
-      { "ip": ["geoip:private", "geoip:ru"], "outboundTag": "BLOCK" },
-      { "domain": ["geosite:private", "geosite:category-ru"], "outboundTag": "BLOCK" },
-      { "protocol": ["bittorrent"], "outboundTag": "BLOCK" }
-    ]
-  }
-}
-EOF
-
-echo
-echo "===== Вставьте в панели: Config Profiles ====="
-cat /opt/remnanode/config-profile.json
-echo
-echo "Копия: /opt/remnanode/config-profile.json"
-echo "Проверка: curl -I https://${DOMAIN}  (после назначения профиля ноде)"
+chmod 700 install-remnanode.sh
+sudo bash ./install-remnanode.sh
