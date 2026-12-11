@@ -24,7 +24,7 @@ cat > /etc/sysctl.d/99-node.conf <<EOF
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 EOF
-sysctl --system >/dev/null
+sysctl -p /etc/sysctl.d/99-node.conf >/dev/null || echo "Предупреждение: BBR не включился, продолжаю"
 
 mkdir -p /opt/remnanode /opt/selfsteal/html
 cd /opt/remnanode
@@ -103,7 +103,7 @@ EOF
 EOF
 
 # Firewall: сначала SSH, чтобы не потерять доступ
-SSH_PORT=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}'); SSH_PORT=${SSH_PORT:-22}
+SSH_PORT=$(sshd -T 2>/dev/null | awk '/^port /&&!p{print $2; p=1}' || true); SSH_PORT=${SSH_PORT:-22}
 ufw allow "${SSH_PORT}/tcp"
 ufw allow 80/tcp
 ufw allow 443/tcp
